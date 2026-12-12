@@ -6,6 +6,8 @@
 import express from "express";
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
+import net from "node:net";
+import tls from "node:tls";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { ImapFlow } from "imapflow";
@@ -49,8 +51,9 @@ function baseUrl(req) {
 
 // ---------- mail helpers ----------
 const imapClient = (cr, host = cr.ih, port = cr.ip) => new ImapFlow({
-  host, port, secure: port === 993, auth: { user: cr.u, pass: cr.p }, logger: false,
-  connectionTimeout: 12000, greetingTimeout: 12000, socketTimeout: 60000,
+  host, port, secure: port === 993, doSTARTTLS: port === 143 ? true : undefined,
+  auth: { user: cr.u, pass: cr.p }, logger: false,
+  connectionTimeout: 30000, greetingTimeout: 30000, socketTimeout: 90000,
 });
 
 async function withImap(cr, fn) {
@@ -70,9 +73,9 @@ async function detectAndVerify(email, pass, override) {
     cands.push(`imap.${domain}`);
   }
   cands = [...new Set(cands.map((h) => h.toLowerCase().replace(/\.$/, "")))];
-  const port = Number(override?.port) || 993;
+  const ports = override?.port ? [Number(override.port)] : [993, 143];
   let lastErr;
-  for (const host of cands) {
+  for (const host of cands) for (const port of ports) {
     const c = imapClient({ u: email, p: pass }, host, port);
     try {
       await c.connect();
@@ -507,6 +510,33 @@ app.get("/", (req, res) => res.send(page("Mail Connector for Claude", `
 <p>Connects Claude to any email account that uses IMAP, such as cPanel or Roundcube webmail. Each person signs in with their own email address.</p>
 <p>Add this URL to Claude as a custom connector:</p><p><code>${esc(baseUrl(req))}/mcp</code></p>
 <p class="small">Open source: read the code before you trust it with your mailbox.</p>`)));
+
+// Diagnostics: can this server reach a domain's mail server? (fixed mail ports only, hosts derived from the domain)
+function probe(host, port) {
+  return new Promise((resolve) => {
+    const t0 = Date.now(); const r = { host, port };
+    const useTls = port === 993 || port === 465;
+    let sock; let data = "";
+    const done = (extra) => { clearTimeout(timer); try { sock.destroy(); } catch {} resolve({ ...r, ...extra, ms: Date.now() - t0 }); };
+    const timer = setTimeout(() => done({ result: data ? "partial" : "no reply within 30s", greeting: data.slice(0, 120) }), 30000);
+    const onData = (d) => { data += d.toString(); if (data.includes("\n")) done({ result: "ok", greeting: data.trim().slice(0, 120) }); };
+    sock = useTls ? tls.connect({ host, port, servername: host }, () => { r.tls = sock.authorized ? "valid certificate" : `certificate problem: ${sock.authorizationError}`; })
+                  : net.connect({ host, port });
+    sock.on("connect", () => { r.tcp_ms = Date.now() - t0; });
+    sock.on("data", onData);
+    sock.on("error", (e) => done({ result: `error: ${e.code || e.message}` }));
+  });
+}
+app.get("/diag", async (req, res) => {
+  const domain = String(req.query.domain || "").toLowerCase().replace(/[^a-z0-9.-]/g, "");
+  if (!domain.includes(".")) return res.status(400).json({ error: "add ?domain=example.org" });
+  let hosts = [`mail.${domain}`, domain];
+  try { (await dns.resolveMx(domain)).forEach((m) => hosts.push(m.exchange.toLowerCase())); } catch {}
+  hosts = [...new Set(hosts)].slice(0, 4);
+  let myIp = null; try { myIp = (await fetch("https://api.ipify.org?format=json").then((r) => r.json())).ip; } catch {}
+  const results = await Promise.all(hosts.flatMap((h) => [993, 143, 465, 587].map((p) => probe(h, p))));
+  res.json({ connector_ip: myIp, results });
+});
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
 app.listen(PORT, () => console.log(`Mail connector listening on ${PORT}`));
