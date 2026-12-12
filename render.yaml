@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: mail-connector
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
